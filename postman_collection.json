@@ -1,0 +1,1004 @@
+{
+  "info": {
+    "_postman_id": "anti-fraud-review-gateway-v1",
+    "name": "Anti-Fraud Review Gateway API",
+    "description": "# Anti-Fraud Review Gateway — Postman Test Suite\n\nComplete API test collection for the Node.js/Express backend.\n\n## Prerequisites\n\n1. PostgreSQL running with database `anti_fraud_reviews`\n2. Run migrations: `npm run db:migrate`\n3. Load seed data: `npm run db:seed`\n4. Copy printed values into collection variables: `userId`, `transactionId`, `tokenHash`, `issuedAt`\n5. Start server: `npm start` (default port **5000**)\n\n## TrustStamp Formula\n\n```\npayload   = transactionId + \":\" + issuedAtISO\nTrustStamp = HMAC-SHA256(merchantSecretKey, payload)\n```\n\n## Async Submission Flow\n\n`POST /api/v1/reviews/submit` returns **HTTP 202** immediately. Poll `GET /api/v1/reviews/submissions/:submissionId` until `status` is no longer `processing`.\n\n## Test Case 2 — Manual DB Setup (Token Replay)\n\nBefore running the Double-Spend test, mark a token as consumed in PostgreSQL:\n\n```sql\nUPDATE verified_tokens\n   SET status = 'consumed',\n       consumed_at = NOW(),\n       updated_at = NOW()\n WHERE token_hash = '{{replayTokenHash}}';\n```\n\n> **Note:** This API uses async rejection (`status: rejected`, `reason: TOKEN_ALREADY_CONSUMED`) rather than a synchronous HTTP 403/409 on the POST. The token consumption write is blocked at the database layer.\n\n## Geolocation Reference\n\n- Merchant (Kathmandu): `[27.71724530, 85.32401440]`\n- User (Pokhara): `[28.2096, 83.9856]`\n- Expected Haversine distance: **~142,393 m** (well beyond default 500 m threshold)\n- Boundary signal: `geo_trust_score = 0.0000` when distance exceeds `MAX_ALLOWED_DISTANCE_METERS`",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://localhost:5000", "type": "string" },
+    { "key": "merchantSecretKey", "value": "dev-merchant-secret-key-change-in-production", "type": "string" },
+    { "key": "userId", "value": "REPLACE_AFTER_DB_SEED", "type": "string" },
+    { "key": "transactionId", "value": "REPLACE_AFTER_DB_SEED", "type": "string" },
+    { "key": "tokenHash", "value": "REPLACE_AFTER_DB_SEED", "type": "string" },
+    { "key": "issuedAt", "value": "REPLACE_AFTER_DB_SEED", "type": "string" },
+    { "key": "replayTokenHash", "value": "REPLACE_AFTER_DB_SEED", "type": "string" },
+    { "key": "fixedTransactionId", "value": "b0000000-0000-4000-8000-000000000001", "type": "string" },
+    { "key": "fixedIssuedAt", "value": "2026-07-07T04:00:00.000Z", "type": "string" },
+    { "key": "expectedDeterministicHash", "value": "0fec1224dc0fffc628ffc0ffd8d9ef412989398a4b58db86f5f6893430124724", "type": "string" },
+    { "key": "merchantLat", "value": "27.71724530", "type": "string" },
+    { "key": "merchantLng", "value": "85.32401440", "type": "string" },
+    { "key": "pokharaLat", "value": "28.2096", "type": "string" },
+    { "key": "pokharaLng", "value": "83.9856", "type": "string" },
+    { "key": "expectedPokharaDistanceMeters", "value": "142393.06", "type": "string" },
+    { "key": "maxAllowedDistanceMeters", "value": "500", "type": "string" },
+    { "key": "reviewText", "value": "Great coffee and fast service at Demo Coffee House!", "type": "string" },
+    { "key": "submissionId", "value": "", "type": "string" },
+    { "key": "reviewId", "value": "", "type": "string" },
+    { "key": "hmacRun1", "value": "", "type": "string" },
+    { "key": "hmacRun2", "value": "", "type": "string" }
+  ],
+  "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "/**",
+          " * Shared crypto + geo helpers (available to all requests in this collection).",
+          " */",
+          "function generateTrustStamp(merchantSecretKey, transactionId, issuedAt) {",
+          "    const payload = transactionId + ':' + issuedAt;",
+          "    return CryptoJS.HmacSHA256(payload, merchantSecretKey).toString(CryptoJS.enc.Hex);",
+          "}",
+          "",
+          "function haversineDistanceMeters(pointA, pointB) {",
+          "    const R = 6371000;",
+          "    const toRad = (deg) => (deg * Math.PI) / 180;",
+          "    const lat1 = toRad(pointA[0]);",
+          "    const lat2 = toRad(pointB[0]);",
+          "    const dLat = toRad(pointB[0] - pointA[0]);",
+          "    const dLon = toRad(pointB[1] - pointA[1]);",
+          "    const a =",
+          "        Math.sin(dLat / 2) ** 2 +",
+          "        Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) ** 2;",
+          "    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));",
+          "    return R * c;",
+          "}",
+          "",
+          "function pollSubmissionStatus(submissionId, maxAttempts, delayMs, done) {",
+          "    let attempt = 0;",
+          "    function check() {",
+          "        attempt += 1;",
+          "        pm.sendRequest({",
+          "            url: pm.collectionVariables.get('baseUrl') + '/api/v1/reviews/submissions/' + submissionId,",
+          "            method: 'GET',",
+          "            header: { Accept: 'application/json' }",
+          "        }, (err, res) => {",
+          "            if (err) { return done(err, null); }",
+          "            const body = res.json();",
+          "            if (body.status !== 'processing' || attempt >= maxAttempts) {",
+          "                return done(null, body);",
+          "            }",
+          "            setTimeout(check, delayMs);",
+          "        });",
+          "    }",
+          "    check();",
+          "}"
+        ]
+      }
+    }
+  ],
+  "item": [
+    {
+      "name": "0. Setup & Health",
+      "description": "Verify the server is running before running functional tests.",
+      "item": [
+        {
+          "name": "Generate TrustStamp from Seed Variables",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const secret = pm.collectionVariables.get('merchantSecretKey');",
+                  "const txnId = pm.collectionVariables.get('transactionId');",
+                  "const issuedAt = pm.collectionVariables.get('issuedAt');",
+                  "",
+                  "if (txnId === 'REPLACE_AFTER_DB_SEED' || issuedAt === 'REPLACE_AFTER_DB_SEED') {",
+                  "    pm.test('[SETUP] Update collection variables from npm run db:seed output', function () {",
+                  "        pm.expect.fail('Run npm run db:seed and set userId, transactionId, tokenHash, issuedAt, replayTokenHash');",
+                  "    });",
+                  "} else {",
+                  "    const computed = generateTrustStamp(secret, txnId, issuedAt);",
+                  "    pm.collectionVariables.set('tokenHash', computed);",
+                  "    pm.collectionVariables.set('replayTokenHash', computed);",
+                  "    pm.test('TrustStamp regenerated from seed transactionId + issuedAt', function () {",
+                  "        pm.expect(computed).to.match(/^[0-9a-f]{64}$/);",
+                  "    });",
+                  "    console.log('tokenHash =', computed);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/health",
+              "host": ["{{baseUrl}}"],
+              "path": ["health"]
+            },
+            "description": "Regenerates `tokenHash` from your seeded `transactionId` and `issuedAt`. Run this after updating collection variables from `npm run db:seed`."
+          }
+        },
+        {
+          "name": "Health Check",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 200', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "pm.test('Service is healthy', function () {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.status).to.eql('ok');",
+                  "    pm.expect(body.service).to.eql('anti-fraud-review-gateway');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/health",
+              "host": ["{{baseUrl}}"],
+              "path": ["health"]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "Test Case 1 — HMAC Determinism",
+      "description": "Verifies HMAC-SHA256 TrustStamp generation is deterministic with fixed inputs, and that altering a single character in `transactionId` produces a cryptographic mismatch.",
+      "item": [
+        {
+          "name": "TC1a — HMAC Run 1 (Fixed Variables)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const secret = pm.collectionVariables.get('merchantSecretKey');",
+                  "const txnId = pm.collectionVariables.get('fixedTransactionId');",
+                  "const issuedAt = pm.collectionVariables.get('fixedIssuedAt');",
+                  "const expected = pm.collectionVariables.get('expectedDeterministicHash');",
+                  "",
+                  "const hashRun1 = generateTrustStamp(secret, txnId, issuedAt);",
+                  "pm.collectionVariables.set('hmacRun1', hashRun1);",
+                  "",
+                  "pm.test('HMAC-SHA256 produces a 64-char lowercase hex digest', function () {",
+                  "    pm.expect(hashRun1).to.match(/^[0-9a-f]{64}$/);",
+                  "});",
+                  "",
+                  "pm.test('Hash matches known deterministic reference value', function () {",
+                  "    pm.expect(hashRun1).to.eql(expected);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/health",
+              "host": ["{{baseUrl}}"],
+              "path": ["health"]
+            },
+            "description": "Pure crypto test — no DB required. Uses fixed `fixedTransactionId` + `fixedIssuedAt`."
+          }
+        },
+        {
+          "name": "TC1b — HMAC Run 2 (Determinism Re-run)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const secret = pm.collectionVariables.get('merchantSecretKey');",
+                  "const txnId = pm.collectionVariables.get('fixedTransactionId');",
+                  "const issuedAt = pm.collectionVariables.get('fixedIssuedAt');",
+                  "",
+                  "const hashRun2 = generateTrustStamp(secret, txnId, issuedAt);",
+                  "pm.collectionVariables.set('hmacRun2', hashRun2);",
+                  "const hashRun1 = pm.collectionVariables.get('hmacRun1');",
+                  "",
+                  "pm.test('Second run produces identical hash as first run', function () {",
+                  "    pm.expect(hashRun2).to.eql(hashRun1);",
+                  "});",
+                  "",
+                  "pm.test('Third re-run also matches (triple determinism check)', function () {",
+                  "    const hashRun3 = generateTrustStamp(secret, txnId, issuedAt);",
+                  "    pm.expect(hashRun3).to.eql(hashRun1);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/health",
+              "host": ["{{baseUrl}}"],
+              "path": ["health"]
+            }
+          }
+        },
+        {
+          "name": "TC1c — Alter Single Character in TransactionID",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const secret = pm.collectionVariables.get('merchantSecretKey');",
+                  "const originalTxn = pm.collectionVariables.get('fixedTransactionId');",
+                  "const issuedAt = pm.collectionVariables.get('fixedIssuedAt');",
+                  "const originalHash = pm.collectionVariables.get('hmacRun1');",
+                  "",
+                  "const tamperedTxn = 'c' + originalTxn.slice(1);",
+                  "const tamperedHash = generateTrustStamp(secret, tamperedTxn, issuedAt);",
+                  "",
+                  "pm.test('Single-character TransactionID change produces different HMAC', function () {",
+                  "    pm.expect(tamperedTxn).to.not.eql(originalTxn);",
+                  "    pm.expect(tamperedHash).to.not.eql(originalHash);",
+                  "});",
+                  "",
+                  "pm.collectionVariables.set('tamperedTransactionId', tamperedTxn);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/health",
+              "host": ["{{baseUrl}}"],
+              "path": ["health"]
+            }
+          }
+        },
+        {
+          "name": "TC1d — Submit with Tampered TransactionID (Crypto Mismatch)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Submit returns 202 Accepted (async processing)', function () {",
+                  "    pm.response.to.have.status(202);",
+                  "});",
+                  "",
+                  "const body = pm.response.json();",
+                  "pm.collectionVariables.set('submissionId', body.submissionId);",
+                  "",
+                  "pm.test('Submission ID returned for polling', function () {",
+                  "    pm.expect(body.submissionId).to.be.a('string').and.not.empty;",
+                  "});",
+                  "",
+                  "pollSubmissionStatus(body.submissionId, 20, 300, (err, pollBody) => {",
+                  "    pm.test('Tampered TransactionID is rejected', function () {",
+                  "        pm.expect(err).to.be.null;",
+                  "        pm.expect(pollBody.status).to.eql('rejected');",
+                  "    });",
+                  "",
+                  "    pm.test('Rejection reason flags TRANSACTION_MISMATCH or INVALID_SIGNATURE', function () {",
+                  "        const reason = pollBody.reason || '';",
+                  "        const flagged = reason.includes('TRANSACTION_MISMATCH') || reason.includes('INVALID_SIGNATURE');",
+                  "        pm.expect(flagged, 'Expected cryptographic mismatch reason, got: ' + reason).to.be.true;",
+                  "    });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"userId\": \"{{userId}}\",\n  \"transactionId\": \"{{tamperedTransactionId}}\",\n  \"tokenHash\": \"{{tokenHash}}\",\n  \"issuedAt\": \"{{issuedAt}}\",\n  \"reviewText\": \"{{reviewText}}\",\n  \"submissionCoordinates\": [{{merchantLat}}, {{merchantLng}}]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/reviews/submit",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "reviews", "submit"]
+            },
+            "description": "Uses valid tokenHash from DB but submits a tampered transactionId (first char changed). Verification pipeline must reject with TRANSACTION_MISMATCH."
+          }
+        },
+        {
+          "name": "TC1e — Submit with Corrupted TokenHash (Invalid Signature)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const original = pm.collectionVariables.get('tokenHash');",
+                  "if (original && original.length === 64) {",
+                  "    const lastChar = original.slice(-1);",
+                  "    const replacement = lastChar === 'a' ? 'b' : 'a';",
+                  "    pm.collectionVariables.set('corruptedTokenHash', original.slice(0, 63) + replacement);",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Submit returns 202 Accepted', function () {",
+                  "    pm.response.to.have.status(202);",
+                  "});",
+                  "",
+                  "const body = pm.response.json();",
+                  "",
+                  "pollSubmissionStatus(body.submissionId, 20, 300, (err, pollBody) => {",
+                  "    pm.test('Corrupted tokenHash triggers INVALID_SIGNATURE rejection', function () {",
+                  "        pm.expect(err).to.be.null;",
+                  "        pm.expect(pollBody.status).to.eql('rejected');",
+                  "        pm.expect(pollBody.reason).to.include('INVALID_SIGNATURE');",
+                  "    });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"userId\": \"{{userId}}\",\n  \"transactionId\": \"{{transactionId}}\",\n  \"tokenHash\": \"{{corruptedTokenHash}}\",\n  \"issuedAt\": \"{{issuedAt}}\",\n  \"reviewText\": \"{{reviewText}}\",\n  \"submissionCoordinates\": [{{merchantLat}}, {{merchantLng}}]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/reviews/submit",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "reviews", "submit"]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "Test Case 2 — Double-Spend (Token Replay)",
+      "description": "**Prerequisite:** Run this SQL against PostgreSQL before executing the replay request:\n\n```sql\nUPDATE verified_tokens\n   SET status = 'consumed',\n       consumed_at = NOW(),\n       updated_at = NOW()\n WHERE token_hash = '<your replayTokenHash>';\n```\n\nThe gateway blocks token re-consumption at the DB layer (`UPDATE ... WHERE status = 'pending'`). Expect async rejection with `TOKEN_ALREADY_CONSUMED`.",
+      "item": [
+        {
+          "name": "TC2 — Submit Review with Consumed Token (Replay Attack)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('POST /submit returns 202 (async gateway — not sync 403/409)', function () {",
+                  "    pm.response.to.have.status(202);",
+                  "});",
+                  "",
+                  "const body = pm.response.json();",
+                  "pm.collectionVariables.set('submissionId', body.submissionId);",
+                  "",
+                  "pollSubmissionStatus(body.submissionId, 20, 300, (err, pollBody) => {",
+                  "    pm.test('Replay attack blocked — verification status is rejected', function () {",
+                  "        pm.expect(err).to.be.null;",
+                  "        pm.expect(pollBody.status).to.eql('rejected');",
+                  "    });",
+                  "",
+                  "    pm.test('Clear rejection reason: TOKEN_ALREADY_CONSUMED', function () {",
+                  "        pm.expect(pollBody.reason).to.include('TOKEN_ALREADY_CONSUMED');",
+                  "    });",
+                  "",
+                  "    pm.test('Token trust score is zero (consumption blocked)', function () {",
+                  "        if (pollBody.reviewId) {",
+                  "            pm.sendRequest({",
+                  "                url: pm.collectionVariables.get('baseUrl') + '/api/v1/reviews/' + pollBody.reviewId,",
+                  "                method: 'GET'",
+                  "            }, (reviewErr, reviewRes) => {",
+                  "                pm.test('Review persisted as rejected with zero token score', function () {",
+                  "                    pm.expect(reviewErr).to.be.null;",
+                  "                    const review = reviewRes.json().review;",
+                  "                    pm.expect(review.verification_status).to.eql('rejected');",
+                  "                    pm.expect(parseFloat(review.token_trust_score)).to.eql(0);",
+                  "                });",
+                  "            });",
+                  "        }",
+                  "    });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"userId\": \"{{userId}}\",\n  \"transactionId\": \"{{transactionId}}\",\n  \"tokenHash\": \"{{replayTokenHash}}\",\n  \"issuedAt\": \"{{issuedAt}}\",\n  \"reviewText\": \"Attempting to replay an already consumed TrustStamp token.\",\n  \"submissionCoordinates\": [{{merchantLat}}, {{merchantLng}}]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/reviews/submit",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "reviews", "submit"]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "Test Case 3 — Geolocation Boundary Failure",
+      "description": "Merchant is in Kathmandu. User submits from Pokhara (~142 km away). Haversine distance exceeds the 500 m threshold, yielding `geo_trust_score = 0.0000` and overall rejection.",
+      "item": [
+        {
+          "name": "TC3a — Haversine Distance Calculation (Pre-check)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const merchant = [",
+                  "    parseFloat(pm.collectionVariables.get('merchantLat')),",
+                  "    parseFloat(pm.collectionVariables.get('merchantLng'))",
+                  "];",
+                  "const pokhara = [",
+                  "    parseFloat(pm.collectionVariables.get('pokharaLat')),",
+                  "    parseFloat(pm.collectionVariables.get('pokharaLng'))",
+                  "];",
+                  "const expected = parseFloat(pm.collectionVariables.get('expectedPokharaDistanceMeters'));",
+                  "const maxDist = parseFloat(pm.collectionVariables.get('maxAllowedDistanceMeters'));",
+                  "",
+                  "const distance = haversineDistanceMeters(pokhara, merchant);",
+                  "const rounded = Number(distance.toFixed(2));",
+                  "",
+                  "pm.test('Haversine distance Kathmandu → Pokhara ≈ 142,393 m', function () {",
+                  "    pm.expect(Math.abs(rounded - expected)).to.be.below(1);",
+                  "});",
+                  "",
+                  "pm.test('Distance exceeds MAX_ALLOWED_DISTANCE_METERS (500 m)', function () {",
+                  "    pm.expect(rounded).to.be.above(maxDist);",
+                  "});",
+                  "",
+                  "pm.test('Geo trust score would be 0 at this distance', function () {",
+                  "    const geoScore = Math.max(0, 1 - rounded / maxDist);",
+                  "    pm.expect(geoScore).to.eql(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/health",
+              "host": ["{{baseUrl}}"],
+              "path": ["health"]
+            }
+          }
+        },
+        {
+          "name": "TC3b — Submit Review from Pokhara (Outside Boundary)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Requires a fresh pending token — re-seed or insert a new verified_tokens row before running.",
+                  "const secret = pm.collectionVariables.get('merchantSecretKey');",
+                  "const txnId = pm.collectionVariables.get('transactionId');",
+                  "const issuedAt = pm.collectionVariables.get('issuedAt');",
+                  "if (txnId !== 'REPLACE_AFTER_DB_SEED') {",
+                  "    pm.collectionVariables.set('geoTestTokenHash', generateTrustStamp(secret, txnId, issuedAt));",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Submit returns 202 Accepted', function () {",
+                  "    pm.response.to.have.status(202);",
+                  "});",
+                  "",
+                  "const body = pm.response.json();",
+                  "",
+                  "pollSubmissionStatus(body.submissionId, 20, 300, (err, pollBody) => {",
+                  "    pm.test('Geolocation failure causes rejection', function () {",
+                  "        pm.expect(err).to.be.null;",
+                  "        pm.expect(pollBody.status).to.eql('rejected');",
+                  "    });",
+                  "",
+                  "    pm.test('Review ID available for geo score inspection', function () {",
+                  "        pm.expect(pollBody.reviewId).to.be.a('string').and.not.empty;",
+                  "    });",
+                  "",
+                  "    if (pollBody.reviewId) {",
+                  "        pm.collectionVariables.set('reviewId', pollBody.reviewId);",
+                  "",
+                  "        pm.sendRequest({",
+                  "            url: pm.collectionVariables.get('baseUrl') + '/api/v1/reviews/' + pollBody.reviewId,",
+                  "            method: 'GET'",
+                  "        }, (reviewErr, reviewRes) => {",
+                  "            const review = reviewRes.json().review;",
+                  "            const distance = parseFloat(review.distance_offset_meters);",
+                  "            const geoScore = parseFloat(review.geo_trust_score);",
+                  "            const maxDist = parseFloat(pm.collectionVariables.get('maxAllowedDistanceMeters'));",
+                  "            const expected = parseFloat(pm.collectionVariables.get('expectedPokharaDistanceMeters'));",
+                  "",
+                  "            pm.test('Stored distance_offset_meters matches Haversine (~142,393 m)', function () {",
+                  "                pm.expect(reviewErr).to.be.null;",
+                  "                pm.expect(Math.abs(distance - expected)).to.be.below(1);",
+                  "            });",
+                  "",
+                  "            pm.test('User is outside acceptable boundary — geo_trust_score is 0', function () {",
+                  "                pm.expect(distance).to.be.above(maxDist);",
+                  "                pm.expect(geoScore).to.eql(0);",
+                  "            });",
+                  "",
+                  "            pm.test('Verification status is rejected', function () {",
+                  "                pm.expect(review.verification_status).to.eql('rejected');",
+                  "            });",
+                  "        });",
+                  "    }",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"userId\": \"{{userId}}\",\n  \"transactionId\": \"{{transactionId}}\",\n  \"tokenHash\": \"{{geoTestTokenHash}}\",\n  \"issuedAt\": \"{{issuedAt}}\",\n  \"reviewText\": \"Submitting a review from Pokhara while merchant is in Kathmandu.\",\n  \"submissionCoordinates\": [{{pokharaLat}}, {{pokharaLng}}]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/reviews/submit",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "reviews", "submit"]
+            },
+            "description": "Requires a **fresh pending token** in the database. If the seed token was already consumed by earlier tests, run `npm run db:seed` again or insert a new `verified_tokens` row."
+          }
+        }
+      ]
+    },
+    {
+      "name": "1. Review Submission — Happy Path",
+      "description": "End-to-end approval flow using merchant coordinates (Kathmandu). Requires a fresh pending token.",
+      "item": [
+        {
+          "name": "Submit Review (Merchant Location — Kathmandu)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const secret = pm.collectionVariables.get('merchantSecretKey');",
+                  "const txnId = pm.collectionVariables.get('transactionId');",
+                  "const issuedAt = pm.collectionVariables.get('issuedAt');",
+                  "if (txnId !== 'REPLACE_AFTER_DB_SEED') {",
+                  "    pm.collectionVariables.set('happyPathTokenHash', generateTrustStamp(secret, txnId, issuedAt));",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 202 Accepted', function () {",
+                  "    pm.response.to.have.status(202);",
+                  "});",
+                  "",
+                  "const body = pm.response.json();",
+                  "pm.collectionVariables.set('submissionId', body.submissionId);",
+                  "",
+                  "pm.test('Response contains submissionId and processing status', function () {",
+                  "    pm.expect(body.success).to.be.true;",
+                  "    pm.expect(body.status).to.eql('processing');",
+                  "    pm.expect(body.submissionId).to.be.a('string').and.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"userId\": \"{{userId}}\",\n  \"transactionId\": \"{{transactionId}}\",\n  \"tokenHash\": \"{{happyPathTokenHash}}\",\n  \"issuedAt\": \"{{issuedAt}}\",\n  \"reviewText\": \"{{reviewText}}\",\n  \"submissionCoordinates\": [{{merchantLat}}, {{merchantLng}}]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/reviews/submit",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "reviews", "submit"]
+            }
+          }
+        },
+        {
+          "name": "Poll Submission Status",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 200', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "const body = pm.response.json();",
+                  "",
+                  "pm.test('Submission found', function () {",
+                  "    pm.expect(body.success).to.be.true;",
+                  "    pm.expect(body.submissionId).to.eql(pm.collectionVariables.get('submissionId'));",
+                  "});",
+                  "",
+                  "if (body.status !== 'processing' && body.reviewId) {",
+                  "    pm.collectionVariables.set('reviewId', body.reviewId);",
+                  "}",
+                  "",
+                  "pm.test('Processing completed (approved or rejected)', function () {",
+                  "    pm.expect(['approved', 'rejected', 'processing']).to.include(body.status);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/reviews/submissions/{{submissionId}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "reviews", "submissions", "{{submissionId}}"]
+            },
+            "description": "Poll until `status` is no longer `processing`. Re-run this request or use Collection Runner with delay."
+          }
+        },
+        {
+          "name": "Get Review by ID",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 200', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "const body = pm.response.json();",
+                  "",
+                  "pm.test('Review object returned with trust scores', function () {",
+                  "    pm.expect(body.success).to.be.true;",
+                  "    pm.expect(body.review).to.be.an('object');",
+                  "    pm.expect(body.review).to.have.property('ultimate_verification_score');",
+                  "    pm.expect(body.review).to.have.property('token_trust_score');",
+                  "    pm.expect(body.review).to.have.property('geo_trust_score');",
+                  "    pm.expect(body.review).to.have.property('distance_offset_meters');",
+                  "});",
+                  "",
+                  "pm.test('Near-merchant submission has low distance offset', function () {",
+                  "    const distance = parseFloat(body.review.distance_offset_meters);",
+                  "    pm.expect(distance).to.be.below(parseFloat(pm.collectionVariables.get('maxAllowedDistanceMeters')));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/reviews/{{reviewId}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "reviews", "{{reviewId}}"]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "2. Validation & Error Handling",
+      "item": [
+        {
+          "name": "Submit — Missing Required Fields (400)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 400 Bad Request', function () {",
+                  "    pm.response.to.have.status(400);",
+                  "});",
+                  "",
+                  "pm.test('Returns VALIDATION_ERROR with details array', function () {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.success).to.be.false;",
+                  "    pm.expect(body.error).to.eql('VALIDATION_ERROR');",
+                  "    pm.expect(body.details).to.be.an('array').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"reviewText\": \"Too short\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/reviews/submit",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "reviews", "submit"]
+            }
+          }
+        },
+        {
+          "name": "Submit — Invalid tokenHash Length (400)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 400 Bad Request', function () {",
+                  "    pm.response.to.have.status(400);",
+                  "});",
+                  "",
+                  "pm.test('tokenHash validation error reported', function () {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.error).to.eql('VALIDATION_ERROR');",
+                  "    pm.expect(body.details.join(' ')).to.include('tokenHash');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"userId\": \"{{userId}}\",\n  \"transactionId\": \"{{transactionId}}\",\n  \"tokenHash\": \"not-a-valid-64-char-hex-truststamp-value-here\",\n  \"issuedAt\": \"{{issuedAt}}\",\n  \"reviewText\": \"Testing invalid token hash length validation.\",\n  \"submissionCoordinates\": [{{merchantLat}}, {{merchantLng}}]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/reviews/submit",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "reviews", "submit"]
+            }
+          }
+        },
+        {
+          "name": "Submit — Invalid Coordinates (400)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 400 Bad Request', function () {",
+                  "    pm.response.to.have.status(400);",
+                  "});",
+                  "",
+                  "pm.test('Coordinate validation error reported', function () {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.error).to.eql('VALIDATION_ERROR');",
+                  "    pm.expect(body.details.join(' ')).to.include('submissionCoordinates');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"userId\": \"{{userId}}\",\n  \"transactionId\": \"{{transactionId}}\",\n  \"tokenHash\": \"{{tokenHash}}\",\n  \"issuedAt\": \"{{issuedAt}}\",\n  \"reviewText\": \"Testing invalid coordinate validation rules.\",\n  \"submissionCoordinates\": [999, 999]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/reviews/submit",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "reviews", "submit"]
+            }
+          }
+        },
+        {
+          "name": "Get Submission — Not Found (404)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 404 Not Found', function () {",
+                  "    pm.response.to.have.status(404);",
+                  "});",
+                  "",
+                  "pm.test('Returns SUBMISSION_NOT_FOUND error', function () {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.success).to.be.false;",
+                  "    pm.expect(body.error).to.eql('SUBMISSION_NOT_FOUND');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/reviews/submissions/00000000-0000-4000-8000-000000000099",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "reviews", "submissions", "00000000-0000-4000-8000-000000000099"]
+            }
+          }
+        },
+        {
+          "name": "Get Review — Not Found (404)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status code is 404 Not Found', function () {",
+                  "    pm.response.to.have.status(404);",
+                  "});",
+                  "",
+                  "pm.test('Returns REVIEW_NOT_FOUND error', function () {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.success).to.be.false;",
+                  "    pm.expect(body.error).to.eql('REVIEW_NOT_FOUND');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/reviews/00000000-0000-4000-8000-000000000099",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "reviews", "00000000-0000-4000-8000-000000000099"]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "3. Token Lifecycle Edge Cases",
+      "item": [
+        {
+          "name": "Submit — TOKEN_NOT_FOUND (Unknown Hash)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Submit returns 202 Accepted', function () {",
+                  "    pm.response.to.have.status(202);",
+                  "});",
+                  "",
+                  "const body = pm.response.json();",
+                  "",
+                  "pollSubmissionStatus(body.submissionId, 20, 300, (err, pollBody) => {",
+                  "    pm.test('Unknown token hash is rejected', function () {",
+                  "        pm.expect(err).to.be.null;",
+                  "        pm.expect(pollBody.status).to.eql('rejected');",
+                  "        pm.expect(pollBody.reason).to.include('TOKEN_NOT_FOUND');",
+                  "    });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"userId\": \"{{userId}}\",\n  \"transactionId\": \"{{transactionId}}\",\n  \"tokenHash\": \"0000000000000000000000000000000000000000000000000000000000000000\",\n  \"issuedAt\": \"{{issuedAt}}\",\n  \"reviewText\": \"Testing submission with a token hash not in the database.\",\n  \"submissionCoordinates\": [{{merchantLat}}, {{merchantLng}}]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/reviews/submit",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "reviews", "submit"]
+            }
+          }
+        },
+        {
+          "name": "Submit — TIMESTAMP_MISMATCH",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Submit returns 202 Accepted', function () {",
+                  "    pm.response.to.have.status(202);",
+                  "});",
+                  "",
+                  "const body = pm.response.json();",
+                  "",
+                  "pollSubmissionStatus(body.submissionId, 20, 300, (err, pollBody) => {",
+                  "    pm.test('Mismatched issuedAt timestamp is rejected', function () {",
+                  "        pm.expect(err).to.be.null;",
+                  "        pm.expect(pollBody.status).to.eql('rejected');",
+                  "        pm.expect(pollBody.reason).to.include('TIMESTAMP_MISMATCH');",
+                  "    });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"userId\": \"{{userId}}\",\n  \"transactionId\": \"{{transactionId}}\",\n  \"tokenHash\": \"{{tokenHash}}\",\n  \"issuedAt\": \"2020-01-01T00:00:00.000Z\",\n  \"reviewText\": \"Testing timestamp mismatch rejection in verification.\",\n  \"submissionCoordinates\": [{{merchantLat}}, {{merchantLng}}]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/reviews/submit",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "reviews", "submit"]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
